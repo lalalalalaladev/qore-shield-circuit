@@ -7,7 +7,8 @@
  * Usage:
  *   QORE_MNEMONIC="word1 word2 ..." npm run agent:demo
  */
-import { createSigningClient } from "@qorechain/sdk";
+import { createClient, TxClient, deriveUnifiedAccount } from "@qorechain/sdk";
+import { DirectSecp256k1HdWallet } from "@cosmjs/proto-signing";
 import { mldsa87 } from "@qorechain/pqc";
 import { classicalKeyFromPrivate } from "@qorechain/qoresign";
 import {
@@ -28,9 +29,34 @@ async function main() {
     process.exit(1);
   }
 
-  const client = await createSigningClient({ network: "testnet", mnemonic });
-  const address = client.address;
+  const sdk = createClient({
+    network: "testnet",
+    endpoints: {
+      rpc: "https://rpc-testnet.qore.host",
+      rest: "https://api-testnet.qore.host",
+      evmRpc: "https://evm-testnet.qore.host",
+    },
+  });
+  // Wallet has a registered PQC key on-chain, so its txs must be hybrid-signed
+  // (secp256k1 + ML-DSA-87). The PQC keypair is derived from the same mnemonic.
+  const acc = await deriveUnifiedAccount(mnemonic);
+  const wallet = await DirectSecp256k1HdWallet.fromMnemonic(mnemonic, {
+    prefix: "qor",
+  });
+  const client = await TxClient.connect({
+    rpcEndpoint: sdk.network.endpoints.rpc,
+    signer: wallet,
+    pqcKeypair: acc.pqc,
+    rest: sdk.network.endpoints.rest,
+  });
+  const address = client.senderAddress;
   console.log("Agent Owner Account:", address);
+  if (address !== "qor147w6st206ypnr39ggxmduqc62pzn3mq8tzt0c6") {
+    console.error(
+      "Derived address does not match the expected QoreX wallet; aborting before broadcast.",
+    );
+    process.exit(1);
+  }
 
   const windowMsg = buildAgentEvmWindow({
     sender: address,
