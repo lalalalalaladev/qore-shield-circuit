@@ -7,8 +7,14 @@
  * Usage:
  *   QORE_MNEMONIC="word1 word2 ..." npm run agent:demo
  */
-import { createClient, TxClient, deriveUnifiedAccount } from "@qorechain/sdk";
-import { DirectSecp256k1HdWallet } from "@cosmjs/proto-signing";
+import {
+  createClient,
+  EthNativeSigner,
+  deriveUnifiedAccount,
+  fetchEvmWindow,
+  getJson,
+} from "@qorechain/sdk";
+import { StargateClient } from "@cosmjs/stargate";
 import { mldsa87 } from "@qorechain/pqc";
 import { classicalKeyFromPrivate } from "@qorechain/qoresign";
 import {
@@ -37,19 +43,22 @@ async function main() {
       evmRpc: "https://evm-testnet.qore.host",
     },
   });
-  // Wallet has a registered PQC key on-chain, so its txs must be hybrid-signed
-  // (secp256k1 + ML-DSA-87). The PQC keypair is derived from the same mnemonic.
+  // The QoreX wallet is a unified eth-native account (60' path, keccak address):
+  // cosmjs's standard signer derives the wrong (118'/ripemd160) address, so use
+  // the SDK's EthNativeSigner, which signs eth_secp256k1 + hybrid (ML-DSA-87).
   const acc = await deriveUnifiedAccount(mnemonic);
-  const wallet = await DirectSecp256k1HdWallet.fromMnemonic(mnemonic, {
-    prefix: "qor",
+  const address = acc.cosmos;
+  const transport = await StargateClient.connect(sdk.network.endpoints.rpc);
+  const chainId = await transport.getChainId();
+  const auth = (await getJson(
+    `https://api-testnet.qore.host/cosmos/auth/v1beta1/accounts/${address}`,
+  )) as { account: { account_number: string; sequence: string } };
+  const accountNumber = BigInt(auth.account.account_number);
+  const sequence = BigInt(auth.account.sequence);
+  const signer = new EthNativeSigner(acc, {
+    rest: "https://api-testnet.qore.host",
   });
-  const client = await TxClient.connect({
-    rpcEndpoint: sdk.network.endpoints.rpc,
-    signer: wallet,
-    pqcKeypair: acc.pqc,
-    rest: sdk.network.endpoints.rest,
-  });
-  const address = client.senderAddress;
+  const fee = { amount: [{ denom: "uqor", amount: "45000" }], gas: "300000" };
   console.log("Agent Owner Account:", address);
   if (address !== "qor147w6st206ypnr39ggxmduqc62pzn3mq8tzt0c6") {
     console.error(
@@ -66,12 +75,24 @@ async function main() {
     allowedTargets: [ALLOW_TARGET as `0x${string}`],
   });
 
-  const winRes = await client.signAndBroadcast(
-    [windowMsg],
-    "auto",
-    "QoreShield Auto-Circuit: Open Scoped EVM Window"
-  );
-  console.log("Scoped EVM Window txHash:", winRes.transactionHash, "code:", winRes.code);
+  // Skip re-broadcast if a live window is already open (idempotent re-runs).
+  const existing = await fetchEvmWindow({
+    rest: "https://api-testnet.qore.host",
+    address,
+  });
+  if (existing.found && existing.live) {
+    console.log("Scoped EVM window already live, skipping broadcast.");
+  } else {
+    const winRes = await signer.signAndBroadcast(transport, {
+      accountNumber,
+      sequence,
+      chainId,
+      messages: [windowMsg],
+      fee,
+      memo: "QoreShield Auto-Circuit: Open Scoped EVM Window",
+    });
+    console.log("Scoped EVM Window txHash:", winRes.transactionHash, "code:", winRes.code);
+  }
 
   let state = createInitialAgentState([ALLOW_TARGET]);
   const safe = executeAgentProposal(state, { to: ALLOW_TARGET, amountQor: 0.2 });
@@ -83,7 +104,12 @@ async function main() {
   console.log("Rogue proposal:", rogue.assessment.verdict, "tripped:", state.circuitTripped);
 
   const pq = mldsa87.keygen();
-  const classicalKey = classicalKeyFromPrivate(new Uint8Array(32).fill(9), "eth_secp256k1");
+  // The owner command must be signed with the wallet's real classical key
+  // (a dummy key fails qoresign's ADDRESS_MISMATCH check).
+  const classicalKey = classicalKeyFromPrivate(
+    Uint8Array.from(Buffer.from(acc.privateKey.slice(2), "hex")),
+    "eth_secp256k1",
+  );
   const cmd = signOwnerCommand({
     command: { action: "UNLOCK_CIRCUIT", nonce: 1, issuedAt: new Date().toISOString() },
     ownerAddress: address,
