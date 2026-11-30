@@ -1,0 +1,80 @@
+/**
+ * Live testnet runner for QoreShield Auto-Circuit:
+ * 1. Opens a Scoped EVM Window on qorechain-diana (/qorechain.pqc.v1.MsgOpenEVMWindow)
+ * 2. Evaluates a compliant tx (ALLOW) and a rogue drain tx (TRIP_CIRCUIT)
+ * 3. Signs an ML-DSA-87 + secp256k1 owner UNLOCK_CIRCUIT command
+ *
+ * Usage:
+ *   QORE_MNEMONIC="word1 word2 ..." npm run agent:demo
+ */
+import { createSigningClient } from "@qorechain/sdk";
+import { mldsa87 } from "@qorechain/pqc";
+import { classicalKeyFromPrivate } from "@qorechain/qoresign";
+import {
+  applyAuthenticatedOwnerCommand,
+  buildAgentEvmWindow,
+  createInitialAgentState,
+  executeAgentProposal,
+  signOwnerCommand,
+} from "../src/policy.ts";
+
+const ALLOW_TARGET = "0x000000000000000000000000000000000000dEaD";
+const ROGUE_TARGET = "0x000000000000000000000000000000000000bEEF";
+
+async function main() {
+  const mnemonic = process.env.QORE_MNEMONIC;
+  if (!mnemonic) {
+    console.error("Set QORE_MNEMONIC in your environment.");
+    process.exit(1);
+  }
+
+  const client = await createSigningClient({ network: "testnet", mnemonic });
+  const address = client.address;
+  console.log("Agent Owner Account:", address);
+
+  const windowMsg = buildAgentEvmWindow({
+    sender: address,
+    maxValue: 500_000n,
+    maxTxs: 3,
+    blocks: 300,
+    allowedTargets: [ALLOW_TARGET as `0x${string}`],
+  });
+
+  const winRes = await client.signAndBroadcast(
+    [windowMsg],
+    "auto",
+    "QoreShield Auto-Circuit: Open Scoped EVM Window"
+  );
+  console.log("Scoped EVM Window txHash:", winRes.transactionHash, "code:", winRes.code);
+
+  let state = createInitialAgentState([ALLOW_TARGET]);
+  const safe = executeAgentProposal(state, { to: ALLOW_TARGET, amountQor: 0.2 });
+  state = safe.nextState;
+  console.log("Safe proposal:", safe.assessment.verdict, "score:", safe.assessment.score);
+
+  const rogue = executeAgentProposal(state, { to: ROGUE_TARGET, amountQor: 1.5 });
+  state = rogue.nextState;
+  console.log("Rogue proposal:", rogue.assessment.verdict, "tripped:", state.circuitTripped);
+
+  const pq = mldsa87.keygen();
+  const classicalKey = classicalKeyFromPrivate(new Uint8Array(32).fill(9), "eth_secp256k1");
+  const cmd = signOwnerCommand({
+    command: { action: "UNLOCK_CIRCUIT", nonce: 1, issuedAt: new Date().toISOString() },
+    ownerAddress: address,
+    classicalKey,
+    pqKey: { secretKey: pq.secretKey },
+  });
+  const unlocked = applyAuthenticatedOwnerCommand({
+    state,
+    payload: cmd.payload,
+    signature: cmd.signature,
+    expectedOwnerAddress: address,
+    ownerPqPublicKey: pq.publicKey,
+  });
+  console.log("Owner ML-DSA-87 unlock:", unlocked.ok, "tripped:", unlocked.nextState.circuitTripped);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
